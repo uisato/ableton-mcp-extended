@@ -242,14 +242,17 @@ def _optional_to_zero_based(index: int, field_name: str = "index") -> int | None
 def _import_plugin_aliases():
     """Return the plugin_aliases module under either launch style.
 
-    Launched as a script (``python MCP_Server/server.py``) only the
-    ``MCP_Server`` folder is on sys.path, so the package-qualified import
-    fails; fall back to the sibling-module import in that case.
+    Try the sibling-module import first. When the server runs as a script
+    the ``MCP_Server`` folder is on sys.path, and if the package is also
+    importable (for example after ``pip install -e .``) a package-qualified
+    import would load server.py a second time as ``MCP_Server.server``,
+    because ``MCP_Server/__init__.py`` imports it. Fall back to the package
+    import when the sibling import is not possible (package-style use).
     """
     try:
-        from MCP_Server import plugin_aliases
-    except ImportError:
         import plugin_aliases
+    except ImportError:
+        from MCP_Server import plugin_aliases
     return plugin_aliases
 
 
