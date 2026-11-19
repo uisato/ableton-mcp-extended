@@ -690,14 +690,25 @@ class AbletonMCP(ControlSurface):
             raise
     
     
+    def _resolve_track(self, track_index):
+        """Resolve a 0-based index to a track: session tracks, then return tracks.
+
+        Used by the handlers that make sense on return tracks (naming and
+        device handling). Clip and arrangement handlers keep indexing
+        self._song.tracks because return tracks have no clips.
+        """
+        all_tracks = list(self._song.tracks) + list(self._song.return_tracks)
+        if track_index < 0 or track_index >= len(all_tracks):
+            raise IndexError("Track index {0} out of range (0-{1})".format(
+                track_index, len(all_tracks) - 1))
+        return all_tracks[track_index]
+
     def _set_track_name(self, track_index, name):
-        """Set the name of a track"""
+        """Set the name of a track (return tracks come after session tracks)"""
         try:
-            if track_index < 0 or track_index >= len(self._song.tracks):
-                raise IndexError("Track index out of range")
-            
+            track = self._resolve_track(track_index)
+
             # Set the name
-            track = self._song.tracks[track_index]
             track.name = name
             
             result = {
@@ -1131,13 +1142,10 @@ class AbletonMCP(ControlSurface):
     
     
     def _load_browser_item(self, track_index, item_uri):
-        """Load a browser item onto a track by its URI"""
+        """Load a browser item onto a track by its URI (return tracks come after session tracks)"""
         try:
-            if track_index < 0 or track_index >= len(self._song.tracks):
-                raise IndexError("Track index out of range")
-            
-            track = self._song.tracks[track_index]
-            
+            track = self._resolve_track(track_index)
+
             # Access the application's browser instance instead of creating a new one
             app = self.application()
             
@@ -1898,18 +1906,14 @@ class AbletonMCP(ControlSurface):
         """Resolve a device reference to (track, device) tuple.
 
         Parameters:
-        - track_index: 0-based track index
+        - track_index: 0-based track index (return tracks come after session tracks)
         - device_index: 0-based device index on track (or within chain)
         - chain_index: optional 0-based chain index for rack devices
 
         Returns (track, device) tuple.
         Raises IndexError or ValueError on invalid references.
         """
-        if track_index < 0 or track_index >= len(self._song.tracks):
-            raise IndexError("Track index {0} out of range (0-{1})".format(
-                track_index, len(self._song.tracks) - 1))
-
-        track = self._song.tracks[track_index]
+        track = self._resolve_track(track_index)
 
         if device_index < 0 or device_index >= len(track.devices):
             raise IndexError("Device index {0} out of range on track '{1}' (0-{2})".format(

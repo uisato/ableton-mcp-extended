@@ -453,7 +453,7 @@ def set_track_name(ctx: Context, track_index: int, name: str) -> str:
     Set the name of a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - name: The new name for the track.
     """
     try:
@@ -658,7 +658,7 @@ def load_instrument_or_effect(ctx: Context, track_index: int, uri: str) -> str:
     Load an instrument or effect onto a track using its URI.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - uri: The URI of the instrument or effect to load (e.g., 'query:Synths#Instrument%20Rack:Bass:FileId_5116').
     """
     try:
@@ -1068,7 +1068,7 @@ def load_external_plugin(
     """Load an external plugin onto a track by plugin name (no URI required).
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - plugin_name: Plugin name to match (e.g., "FabFilter Pro-Q 3").
     - exact_match: If True, require exact normalized name match.
     - refresh_cache: If True, force a rescan before matching.
@@ -1129,7 +1129,7 @@ def load_drum_kit(ctx: Context, track_index: int, rack_uri: str, kit_path: str) 
     Load a drum rack and then load a specific drum kit into it.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - rack_uri: The URI of the drum rack to load (e.g., 'Drums/Drum Rack').
     - kit_path: Path to the drum kit inside the browser (e.g., 'drums/acoustic/kit1').
     """
@@ -1702,7 +1702,7 @@ def get_device_parameters(
     """List parameters for a device on a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number on the track (1-based, default 1).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain).
     - category: Filter by category name (returns detail for that category).
@@ -1796,7 +1796,7 @@ def set_device_parameter(
     """Set a device parameter value.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based, default 1).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain).
     - parameter_name: Parameter name, friendly alias, or partial match.
@@ -1885,7 +1885,7 @@ def enable_device(
     """Enable (activate) a device on a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based). Use 0 if using device_name.
     - device_name: Device name (alternative to device_index).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain).
@@ -1904,7 +1904,7 @@ def disable_device(
     """Disable (bypass) a device on a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based). Use 0 if using device_name.
     - device_name: Device name (alternative to device_index).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain).
@@ -1960,7 +1960,7 @@ def get_chain_info(
     """List chains in a rack device, or devices within a specific chain.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based, default 1).
     - chain_index: Chain number (1-based) to drill into. 0 = list all chains.
     """
@@ -2009,7 +2009,7 @@ def get_drum_pad_info(ctx: Context, track_index: int, device_index: int = 1) -> 
     """List filled drum pads in a Drum Rack.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based, default 1).
     """
     try:
@@ -2050,7 +2050,7 @@ def delete_device(
     """Delete a device from a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based).
     - device_name: Device name (alternative to device_index).
     """
@@ -2178,7 +2178,7 @@ def navigate_device_preset(
     """Navigate device presets (next/previous/current).
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based, default 1).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain).
     - direction: "next", "previous", or "current".

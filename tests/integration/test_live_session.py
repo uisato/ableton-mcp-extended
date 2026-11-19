@@ -8,9 +8,13 @@ Run from the repo root, with Live open:
 
     python -m pytest tests/integration -m integration -v
 
-Safety: every test that changes the set works on a scratch MIDI track that it
-creates and removes again. Read-only checks touch nothing. The set's existing
-tracks, returns and devices are never modified.
+Safety: all tests that change the set use a scratch MIDI track that they
+create and remove again, except the two return-track tests in
+TestReturnTrackEditing. Those make a temporary change to the set's first
+return track (a rename, and one Utility device) and restore it in a ``finally``
+block, then assert that the original name and device list are back. They skip
+when the set has no return tracks. Loading a device also selects that track
+in Live. Read-only checks touch nothing.
 """
 import json
 import math
@@ -162,3 +166,57 @@ class TestDeviceTools:
         )
         line = next(l for l in after.splitlines() if width in l)
         assert "(normalized 0.75)" in line
+
+
+def _first_return(server, ctx):
+    """(1-based number, track info) of the first return track, or skip."""
+    session = _session(server, ctx)
+    if session["return_track_count"] == 0:
+        pytest.skip("Set has no return tracks")
+    number = session["track_count"] + 1
+    return number, json.loads(server.get_track_info(ctx, number))
+
+
+def _device_names(server, ctx, number):
+    info = json.loads(server.get_track_info(ctx, number))
+    return [d["name"] for d in info["devices"]]
+
+
+class TestReturnTrackEditing:
+    def test_rename_return_track_and_restore(self, server, ctx):
+        number, original = _first_return(server, ctx)
+        original_name = original["name"]
+        original_devices = [d["name"] for d in original["devices"]]
+        temp_name = original_name + "_tmp"
+        try:
+            reply = server.set_track_name(ctx, number, temp_name)
+            assert "Error" not in reply, reply
+            renamed = json.loads(server.get_track_info(ctx, number))
+            assert renamed["name"] == temp_name
+            assert renamed["is_return_track"] is True
+        finally:
+            server.set_track_name(ctx, number, original_name)
+        restored = json.loads(server.get_track_info(ctx, number))
+        assert restored["name"] == original_name
+        assert [d["name"] for d in restored["devices"]] == original_devices
+
+    def test_load_and_delete_utility_on_return_track(self, server, ctx):
+        number, original = _first_return(server, ctx)
+        original_name = original["name"]
+        original_devices = [d["name"] for d in original["devices"]]
+        if "Utility" in original_devices:
+            pytest.skip("First return already has a Utility; cannot tell the new one apart")
+        try:
+            reply = server.load_instrument_or_effect(ctx, number, UTILITY_URI)
+            assert "New devices: Utility" in reply, reply
+            assert "Utility" in _device_names(server, ctx, number)
+        finally:
+            # The return had no Utility before, so any Utility now is ours.
+            names = _device_names(server, ctx, number)
+            if "Utility" in names:
+                server.delete_device(
+                    ctx, track_index=number, device_index=names.index("Utility") + 1
+                )
+        restored = json.loads(server.get_track_info(ctx, number))
+        assert restored["name"] == original_name
+        assert [d["name"] for d in restored["devices"]] == original_devices
