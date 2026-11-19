@@ -295,3 +295,54 @@ class TestCreateCuePointAssignsName:
         script._create_cue_point(time=16.0, name="")
 
         assert cue.name == "1.1.1"
+
+
+class TestGetDeviceParameterDisplay:
+    def _script(self):
+        param = MagicMock()
+        param.name = "HF Gain"
+        param.__str__ = lambda self: "10.0 dB"
+        other = MagicMock()
+        other.name = "LF Gain"
+        other.__str__ = lambda self: "0.0 dB"
+        device = MagicMock()
+        device.name = "EQ"
+        device.parameters = [other, param]
+        track = _NormalTrack("Synth")
+        track.devices = [device]
+        return _make_script([track]), param
+
+    def test_returns_current_display_string_by_name(self):
+        script, _ = self._script()
+
+        result = script._get_device_parameter_display(0, 0, None, "HF Gain", None)
+
+        assert result == {"parameter_name": "HF Gain", "display_value": "10.0 dB"}
+
+    def test_returns_current_display_string_by_index(self):
+        script, _ = self._script()
+
+        result = script._get_device_parameter_display(0, 0, None, None, 1)
+
+        assert result["display_value"] == "10.0 dB"
+
+    def test_does_not_write_the_parameter(self):
+        script, param = self._script()
+        param.value = 0.25
+
+        script._get_device_parameter_display(0, 0, None, "HF Gain", None)
+
+        assert param.value == 0.25
+
+    def test_command_is_routed_by_process_command(self):
+        script, _ = self._script()
+        script.log_message = lambda msg: None
+
+        response = script._process_command({
+            "type": "get_device_parameter_display",
+            "params": {"track_index": 0, "device_index": 0,
+                       "chain_index": None, "parameter_index": 1},
+        })
+
+        assert response["status"] == "success"
+        assert response["result"]["display_value"] == "10.0 dB"

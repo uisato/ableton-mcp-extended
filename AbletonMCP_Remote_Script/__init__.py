@@ -452,6 +452,13 @@ class AbletonMCP(ControlSurface):
                 ci = params.get("chain_index", None)
                 show_all = params.get("show_all", False)
                 response["result"] = self._get_device_parameters(ti, di, ci, show_all)
+            elif command_type == "get_device_parameter_display":
+                ti = params.get("track_index", 0)
+                di = params.get("device_index", 0)
+                ci = params.get("chain_index", None)
+                pn = params.get("parameter_name", None)
+                pi = params.get("parameter_index", None)
+                response["result"] = self._get_device_parameter_display(ti, di, ci, pn, pi)
             elif command_type == "get_chain_info":
                 ti = params.get("track_index", 0)
                 di = params.get("device_index", 0)
@@ -1651,6 +1658,36 @@ class AbletonMCP(ControlSurface):
             }
         except Exception as e:
             self.log_message("Error setting device parameter: " + str(e))
+            raise
+
+    def _get_device_parameter_display(self, track_index, device_index, chain_index=None,
+                                      parameter_name=None, parameter_index=None):
+        """Read one parameter's current display string (read-only).
+
+        Some plugins only refresh a parameter's display text after the write
+        that changed it has been read back, so set_device_parameter's reply can
+        lag one write behind. The server calls this after the write instead.
+        """
+        try:
+            track, device = self._resolve_device(track_index, device_index)
+
+            target_device = device
+            if chain_index is not None:
+                if not device.can_have_chains:
+                    raise ValueError("Device '{0}' is not a rack".format(device.name))
+                chain = device.chains[chain_index]
+                if not chain.devices:
+                    raise ValueError("Chain '{0}' has no devices".format(chain.name))
+                target_device = chain.devices[0]
+
+            param, match_type = self._find_parameter(
+                target_device, name=parameter_name, index=parameter_index)
+            return {
+                "parameter_name": param.name,
+                "display_value": str(param),
+            }
+        except Exception as e:
+            self.log_message("Error reading device parameter display: " + str(e))
             raise
 
     def _set_device_enabled(self, track_index, device_index, chain_index=None, enabled=True):

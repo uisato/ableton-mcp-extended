@@ -1839,11 +1839,31 @@ def set_device_parameter(
         })
 
         param_name = result.get("parameter_name", "?")
-        display = result.get("display_value", "?")
         new_val = result.get("new_value", value)
         clamped = result.get("clamped", False)
 
-        msg = "Set {0} to {1} (normalized {2})".format(param_name, display, round(new_val, 2))
+        # The display string in the write's own reply can be one write stale
+        # (some plugins refresh it only after it has been read), so read it
+        # again with one extra round trip. If that fails, omit it rather than
+        # print a stale value.
+        display = None
+        try:
+            fresh = ableton.send_command("get_device_parameter_display", {
+                "track_index": ti,
+                "device_index": di,
+                "chain_index": ci,
+                # Mirror how the write picked the parameter: name wins over index.
+                "parameter_name": param_name if resolved_name else None,
+                "parameter_index": pi,
+            })
+            display = fresh.get("display_value")
+        except Exception as e:
+            logger.warning(f"Could not re-read parameter display: {str(e)}")
+
+        if display:
+            msg = "Set {0} to {1} (normalized {2})".format(param_name, display, round(new_val, 2))
+        else:
+            msg = "Set {0} (normalized {1})".format(param_name, round(new_val, 2))
         if alias_used:
             msg += " [alias: {0}]".format(alias_used)
         if clamped:

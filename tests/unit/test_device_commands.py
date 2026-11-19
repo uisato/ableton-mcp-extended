@@ -105,6 +105,7 @@ class TestSetDeviceParameter:
             {"device_name": "Wavetable", "parameters": []},
             {"parameter_name": "Filter Freq", "old_value": 0.5,
              "new_value": 0.8, "display_value": "800 Hz", "clamped": False},
+            {"parameter_name": "Filter Freq", "display_value": "800 Hz"},
         ]
         mock_conn.return_value = mock_ableton
 
@@ -117,10 +118,11 @@ class TestSetDeviceParameter:
     def test_sends_by_index(self, mock_conn):
         # Setting a parameter by index should bypass alias resolution
         mock_ableton = MagicMock()
-        mock_ableton.send_command.return_value = {
-            "parameter_name": "Volume", "old_value": 0.5,
-            "new_value": 0.75, "display_value": "-3 dB", "clamped": False,
-        }
+        mock_ableton.send_command.side_effect = [
+            {"parameter_name": "Volume", "old_value": 0.5,
+             "new_value": 0.75, "display_value": "-3 dB", "clamped": False},
+            {"parameter_name": "Volume", "display_value": "-3 dB"},
+        ]
         mock_conn.return_value = mock_ableton
 
         result = set_device_parameter(MagicMock(), track_index=1, parameter_index=5, value=0.75)
@@ -134,6 +136,7 @@ class TestSetDeviceParameter:
             {"device_name": "Test", "parameters": []},
             {"parameter_name": "P", "old_value": 0.0,
              "new_value": 1.0, "display_value": "max", "clamped": True},
+            {"parameter_name": "P", "display_value": "max"},
         ]
         mock_conn.return_value = mock_ableton
 
@@ -149,6 +152,7 @@ class TestSetDeviceParameter:
             {"device_name": "Serum", "parameters": []},
             {"parameter_name": "Osc A WT Pos", "old_value": 0.0,
              "new_value": 0.5, "display_value": "50%", "clamped": False},
+            {"parameter_name": "Osc A WT Pos", "display_value": "50%"},
         ]
         mock_conn.return_value = mock_ableton
 
@@ -158,6 +162,64 @@ class TestSetDeviceParameter:
         second_call = mock_ableton.send_command.call_args_list[1]
         assert second_call[0][1]["parameter_name"] == "Osc A WT Pos"
         assert "alias" in result
+
+    @patch('MCP_Server.server.get_ableton_connection')
+    def test_reply_uses_fresh_display_not_the_stale_write_reply(self, mock_conn):
+        # The write's own reply can carry the previous display string; the
+        # reply must show what a second read of just that parameter returns.
+        mock_ableton = MagicMock()
+        mock_ableton.send_command.side_effect = [
+            {"parameter_name": "HF Gain", "old_value": 0.5,
+             "new_value": 0.75, "display_value": "0.0 dB", "clamped": False},
+            {"parameter_name": "HF Gain", "display_value": "10.0 dB"},
+        ]
+        mock_conn.return_value = mock_ableton
+
+        result = set_device_parameter(MagicMock(), track_index=1, parameter_index=3, value=0.75)
+
+        assert result == "Set HF Gain to 10.0 dB (normalized 0.75)"
+        assert mock_ableton.send_command.call_count == 2
+        cmd, params = mock_ableton.send_command.call_args_list[1][0]
+        assert cmd == "get_device_parameter_display"
+        # 1-based user numbers arrive 0-based; index is used when no name given
+        assert params == {
+            "track_index": 0, "device_index": 0, "chain_index": None,
+            "parameter_name": None, "parameter_index": 2,
+        }
+
+    @patch('MCP_Server.server.get_ableton_connection')
+    def test_reread_by_name_uses_resolved_parameter_name(self, mock_conn):
+        mock_ableton = MagicMock()
+        mock_ableton.send_command.side_effect = [
+            {"device_name": "Serum", "parameters": []},
+            {"parameter_name": "Osc A WT Pos", "old_value": 0.0,
+             "new_value": 0.5, "display_value": "stale", "clamped": False},
+            {"parameter_name": "Osc A WT Pos", "display_value": "50%"},
+        ]
+        mock_conn.return_value = mock_ableton
+
+        result = set_device_parameter(MagicMock(), track_index=1, chain_index=2,
+                                      parameter_name="wavetable position", value=0.5)
+
+        assert "to 50%" in result and "stale" not in result
+        params = mock_ableton.send_command.call_args_list[2][0][1]
+        assert params["parameter_name"] == "Osc A WT Pos"
+        assert params["chain_index"] == 1
+
+    @patch('MCP_Server.server.get_ableton_connection')
+    def test_failed_reread_omits_display_instead_of_printing_stale(self, mock_conn):
+        mock_ableton = MagicMock()
+        mock_ableton.send_command.side_effect = [
+            {"parameter_name": "HF Gain", "old_value": 0.5,
+             "new_value": 0.75, "display_value": "0.0 dB", "clamped": False},
+            Exception("Unknown command: get_device_parameter_display"),
+        ]
+        mock_conn.return_value = mock_ableton
+
+        result = set_device_parameter(MagicMock(), track_index=1, parameter_index=3, value=0.75)
+
+        assert result == "Set HF Gain (normalized 0.75)"
+        assert "0.0 dB" not in result
 
 
 class TestEnableDisableDevice:
