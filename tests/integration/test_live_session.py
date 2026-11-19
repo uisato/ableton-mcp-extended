@@ -159,8 +159,9 @@ class TestDeviceTools:
         assert "No module named" not in reply
         assert "Error" not in reply
 
-        # The reply's display string can lag one write behind (seen on VST3),
-        # so confirm the new value by re-reading instead.
+        # set_device_parameter now re-reads the display after the write (it used
+        # to lag one write behind on VST3); confirm the stored value by reading
+        # the parameter list independently as well.
         after = server.get_device_parameters(
             ctx, track_index=scratch_track, device_index=1, show_all=True
         )
