@@ -57,3 +57,45 @@ def test_plugin_aliases_resolve_under_script_style_launch():
     )
     assert result.returncode == 0, result.stderr or result.stdout
     assert "OK" in result.stdout
+
+
+_DOUBLE_LOAD_SCRIPT = textwrap.dedent("""
+    import sys
+    from unittest.mock import MagicMock
+
+    # Script-style launch where the package is ALSO importable, as after
+    # ``pip install -e .``: both the repo root and the MCP_Server folder
+    # are on sys.path, with the MCP_Server folder first.
+    server_dir = sys.argv[1]
+    repo_root = sys.argv[2]
+    sys.path[:] = [server_dir, repo_root] + [
+        p for p in sys.path if p and p not in (repo_root, server_dir)
+    ]
+
+    fastmcp = MagicMock()
+    fastmcp.FastMCP.return_value.tool.return_value = lambda fn: fn
+    sys.modules["mcp"] = MagicMock()
+    sys.modules["mcp.server"] = MagicMock()
+    sys.modules["mcp.server.fastmcp"] = fastmcp
+
+    import server
+
+    aliases = server._import_plugin_aliases()
+    assert callable(aliases.resolve_alias)
+    assert "MCP_Server.server" not in sys.modules, (
+        "server.py was loaded a second time as MCP_Server.server"
+    )
+    print("OK")
+""")
+
+
+def test_plugin_aliases_import_does_not_double_load_server():
+    result = subprocess.run(
+        [sys.executable, "-c", _DOUBLE_LOAD_SCRIPT, SERVER_DIR, REPO_ROOT],
+        capture_output=True,
+        text=True,
+        cwd=SERVER_DIR,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert "OK" in result.stdout

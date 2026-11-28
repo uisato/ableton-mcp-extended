@@ -242,14 +242,17 @@ def _optional_to_zero_based(index: int, field_name: str = "index") -> int | None
 def _import_plugin_aliases():
     """Return the plugin_aliases module under either launch style.
 
-    Launched as a script (``python MCP_Server/server.py``) only the
-    ``MCP_Server`` folder is on sys.path, so the package-qualified import
-    fails; fall back to the sibling-module import in that case.
+    Try the sibling-module import first. When the server runs as a script
+    the ``MCP_Server`` folder is on sys.path, and if the package is also
+    importable (for example after ``pip install -e .``) a package-qualified
+    import would load server.py a second time as ``MCP_Server.server``,
+    because ``MCP_Server/__init__.py`` imports it. Fall back to the package
+    import when the sibling import is not possible (package-style use).
     """
     try:
-        from MCP_Server import plugin_aliases
-    except ImportError:
         import plugin_aliases
+    except ImportError:
+        from MCP_Server import plugin_aliases
     return plugin_aliases
 
 
@@ -450,7 +453,7 @@ def set_track_name(ctx: Context, track_index: int, name: str) -> str:
     Set the name of a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - name: The new name for the track.
     """
     try:
@@ -655,7 +658,7 @@ def load_instrument_or_effect(ctx: Context, track_index: int, uri: str) -> str:
     Load an instrument or effect onto a track using its URI.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - uri: The URI of the instrument or effect to load (e.g., 'query:Synths#Instrument%20Rack:Bass:FileId_5116').
     """
     try:
@@ -1065,7 +1068,7 @@ def load_external_plugin(
     """Load an external plugin onto a track by plugin name (no URI required).
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - plugin_name: Plugin name to match (e.g., "FabFilter Pro-Q 3").
     - exact_match: If True, require exact normalized name match.
     - refresh_cache: If True, force a rescan before matching.
@@ -1126,7 +1129,7 @@ def load_drum_kit(ctx: Context, track_index: int, rack_uri: str, kit_path: str) 
     Load a drum rack and then load a specific drum kit into it.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - rack_uri: The URI of the drum rack to load (e.g., 'Drums/Drum Rack').
     - kit_path: Path to the drum kit inside the browser (e.g., 'drums/acoustic/kit1').
     """
@@ -1699,7 +1702,7 @@ def get_device_parameters(
     """List parameters for a device on a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number on the track (1-based, default 1).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain).
     - category: Filter by category name (returns detail for that category).
@@ -1793,7 +1796,7 @@ def set_device_parameter(
     """Set a device parameter value.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based, default 1).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain).
     - parameter_name: Parameter name, friendly alias, or partial match.
@@ -1836,11 +1839,31 @@ def set_device_parameter(
         })
 
         param_name = result.get("parameter_name", "?")
-        display = result.get("display_value", "?")
         new_val = result.get("new_value", value)
         clamped = result.get("clamped", False)
 
-        msg = "Set {0} to {1} (normalized {2})".format(param_name, display, round(new_val, 2))
+        # The display string in the write's own reply can be one write stale
+        # (some plugins refresh it only after it has been read), so read it
+        # again with one extra round trip. If that fails, omit it rather than
+        # print a stale value.
+        display = None
+        try:
+            fresh = ableton.send_command("get_device_parameter_display", {
+                "track_index": ti,
+                "device_index": di,
+                "chain_index": ci,
+                # Mirror how the write picked the parameter: name wins over index.
+                "parameter_name": param_name if resolved_name else None,
+                "parameter_index": pi,
+            })
+            display = fresh.get("display_value")
+        except Exception as e:
+            logger.warning(f"Could not re-read parameter display: {str(e)}")
+
+        if display:
+            msg = "Set {0} to {1} (normalized {2})".format(param_name, display, round(new_val, 2))
+        else:
+            msg = "Set {0} (normalized {1})".format(param_name, round(new_val, 2))
         if alias_used:
             msg += " [alias: {0}]".format(alias_used)
         if clamped:
@@ -1862,7 +1885,7 @@ def enable_device(
     """Enable (activate) a device on a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based). Use 0 if using device_name.
     - device_name: Device name (alternative to device_index).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain).
@@ -1881,7 +1904,7 @@ def disable_device(
     """Disable (bypass) a device on a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based). Use 0 if using device_name.
     - device_name: Device name (alternative to device_index).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain).
@@ -1937,7 +1960,7 @@ def get_chain_info(
     """List chains in a rack device, or devices within a specific chain.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based, default 1).
     - chain_index: Chain number (1-based) to drill into. 0 = list all chains.
     """
@@ -1986,7 +2009,7 @@ def get_drum_pad_info(ctx: Context, track_index: int, device_index: int = 1) -> 
     """List filled drum pads in a Drum Rack.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based, default 1).
     """
     try:
@@ -2027,7 +2050,7 @@ def delete_device(
     """Delete a device from a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based).
     - device_name: Device name (alternative to device_index).
     """
@@ -2155,7 +2178,7 @@ def navigate_device_preset(
     """Navigate device presets (next/previous/current).
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based, default 1).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain).
     - direction: "next", "previous", or "current".

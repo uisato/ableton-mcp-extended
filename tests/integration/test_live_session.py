@@ -8,9 +8,13 @@ Run from the repo root, with Live open:
 
     python -m pytest tests/integration -m integration -v
 
-Safety: every test that changes the set works on a scratch MIDI track that it
-creates and removes again. Read-only checks touch nothing. The set's existing
-tracks, returns and devices are never modified.
+Safety: all tests that change the set use a scratch MIDI track that they
+create and remove again, except the two return-track tests in
+TestReturnTrackEditing. Those make a temporary change to the set's first
+return track (a rename, and one Utility device) and restore it in a ``finally``
+block, then assert that the original name and device list are back. They skip
+when the set has no return tracks. Loading a device also selects that track
+in Live. Read-only checks touch nothing.
 """
 import json
 import math
@@ -155,10 +159,78 @@ class TestDeviceTools:
         assert "No module named" not in reply
         assert "Error" not in reply
 
-        # The reply's display string can lag one write behind (seen on VST3),
-        # so confirm the new value by re-reading instead.
+        # set_device_parameter now re-reads the display after the write (it used
+        # to lag one write behind on VST3); confirm the stored value by reading
+        # the parameter list independently as well.
         after = server.get_device_parameters(
             ctx, track_index=scratch_track, device_index=1, show_all=True
         )
         line = next(l for l in after.splitlines() if width in l)
         assert "(normalized 0.75)" in line
+
+
+def _first_return(server, ctx):
+    """(1-based number, track info) of the first return track, or skip."""
+    session = _session(server, ctx)
+    if session["return_track_count"] == 0:
+        pytest.skip("Set has no return tracks")
+    number = session["track_count"] + 1
+    return number, json.loads(server.get_track_info(ctx, number))
+
+
+_RETURN_PREFIX = re.compile(r"^[A-Z]-")
+
+
+def _without_return_prefix(name):
+    """Live shows return tracks as 'A-<name>' and adds the 'A-' itself.
+
+    Setting a return track's name to 'A-Reverb' therefore gives 'A-A-Reverb';
+    set 'Reverb' instead. This strips the prefix Live added to a name we read.
+    """
+    return _RETURN_PREFIX.sub("", name, count=1)
+
+
+def _device_names(server, ctx, number):
+    info = json.loads(server.get_track_info(ctx, number))
+    return [d["name"] for d in info["devices"]]
+
+
+class TestReturnTrackEditing:
+    def test_rename_return_track_and_restore(self, server, ctx):
+        number, original = _first_return(server, ctx)
+        original_name = original["name"]          # e.g. "A-Reverb"
+        base_name = _without_return_prefix(original_name)    # e.g. "Reverb"
+        original_devices = [d["name"] for d in original["devices"]]
+        try:
+            # Live adds the "A-" prefix itself, so pass the name without it.
+            reply = server.set_track_name(ctx, number, base_name + "_tmp")
+            assert "Error" not in reply, reply
+            renamed = json.loads(server.get_track_info(ctx, number))
+            assert renamed["name"] == original_name + "_tmp"
+            assert renamed["is_return_track"] is True
+        finally:
+            server.set_track_name(ctx, number, base_name)
+        restored = json.loads(server.get_track_info(ctx, number))
+        assert restored["name"] == original_name
+        assert [d["name"] for d in restored["devices"]] == original_devices
+
+    def test_load_and_delete_utility_on_return_track(self, server, ctx):
+        number, original = _first_return(server, ctx)
+        original_name = original["name"]
+        original_devices = [d["name"] for d in original["devices"]]
+        if "Utility" in original_devices:
+            pytest.skip("First return already has a Utility; cannot tell the new one apart")
+        try:
+            reply = server.load_instrument_or_effect(ctx, number, UTILITY_URI)
+            assert "New devices: Utility" in reply, reply
+            assert "Utility" in _device_names(server, ctx, number)
+        finally:
+            # The return had no Utility before, so any Utility now is ours.
+            names = _device_names(server, ctx, number)
+            if "Utility" in names:
+                server.delete_device(
+                    ctx, track_index=number, device_index=names.index("Utility") + 1
+                )
+        restored = json.loads(server.get_track_info(ctx, number))
+        assert restored["name"] == original_name
+        assert [d["name"] for d in restored["devices"]] == original_devices
