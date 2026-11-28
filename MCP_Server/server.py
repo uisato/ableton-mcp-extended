@@ -256,6 +256,15 @@ def _import_plugin_aliases():
     return plugin_aliases
 
 
+def _import_snapshots():
+    """Return the snapshots module under either launch style (see _import_plugin_aliases)."""
+    try:
+        import snapshots
+    except ImportError:
+        from MCP_Server import snapshots
+    return snapshots
+
+
 # Parameter normalization utilities
 
 
@@ -1217,6 +1226,214 @@ def load_external_plugin(
     except Exception as e:
         logger.error(f"Error loading external plugin: {str(e)}")
         return f"Error loading external plugin: {str(e)}"
+
+
+# --- Session snapshots ---
+
+
+def _capture_session_state(ableton: AbletonConnection) -> Dict[str, Any]:
+    """Read tracks, devices and parameters from Live (sequential socket calls)."""
+    session = ableton.send_command("get_session_info")
+    total = int(session.get("track_count", 0)) + int(session.get("return_track_count", 0))
+    tracks: List[Dict[str, Any]] = []
+    for idx in range(total):
+        info = ableton.send_command("get_track_info", {"track_index": idx})
+        devices = []
+        for dev in info.get("devices", []):
+            params = ableton.send_command("get_device_parameters", {
+                "track_index": idx,
+                "device_index": dev["index"],
+                "show_all": True,
+            })
+            devices.append({
+                "index": dev["index"],
+                "name": dev.get("name"),
+                "class_name": dev.get("class_name"),
+                "type": dev.get("type"),
+                "parameters": [
+                    {
+                        "index": p["index"],
+                        "name": p["name"],
+                        "value": p.get("value"),
+                        "display_value": p.get("display_value"),
+                        "is_enabled": p.get("is_enabled", True),
+                    }
+                    for p in params.get("parameters", [])
+                ],
+            })
+        tracks.append({
+            "index": info.get("index", idx),
+            "track_number": info.get("track_number", idx + 1),
+            "name": info.get("name"),
+            "is_return_track": bool(info.get("is_return_track", False)),
+            "is_audio_track": info.get("is_audio_track"),
+            "is_midi_track": info.get("is_midi_track"),
+            "is_group_track": info.get("is_group_track"),
+            "mute": info.get("mute"),
+            "solo": info.get("solo"),
+            "arm": info.get("arm"),
+            "volume": info.get("volume"),
+            "panning": info.get("panning"),
+            "devices": devices,
+        })
+    try:
+        cues = ableton.send_command("get_cue_points").get("cue_points", [])
+    except Exception:
+        cues = []
+    return {"session": session, "tracks": tracks, "cue_points": cues}
+
+
+def _snapshot_directory(ableton: AbletonConnection, snaps) -> Any:
+    session = ableton.send_command("get_session_info")
+    return snaps.snapshot_dir_for(session.get("file_path"))
+
+
+@mcp.tool()
+def save_snapshot(ctx: Context, label: str, note: str = "") -> str:
+    """Save a snapshot of the session to a snapshots/ folder next to the saved set.
+
+    Records tempo, every track's name/volume/pan/mute/solo/arm, each device chain
+    and all plugin parameter values (with Live's display strings), and cue points.
+    Not captured: audio, clips, automation, routing, colors. Unsaved sets fall back
+    to ~/Music/Ableton/mcp_snapshots/_unsaved.
+
+    Parameters:
+    - label: Short name for the snapshot (stored as snake_case).
+    - note: Optional free-text note stored with it.
+    """
+    try:
+        snaps = _import_snapshots()
+        ableton = get_ableton_connection()
+        state = _capture_session_state(ableton)
+        data = snaps.build_snapshot(label, note, state["session"], state["tracks"], state["cue_points"])
+        directory = snaps.snapshot_dir_for(state["session"].get("file_path"))
+        path = snaps.write_snapshot(directory, data, label)
+        n_dev = sum(len(t["devices"]) for t in state["tracks"])
+        n_par = sum(len(d["parameters"]) for t in state["tracks"] for d in t["devices"])
+        where = "next to your set" if state["session"].get("file_path") else "in the fallback folder (set is unsaved)"
+        return (
+            "Saved snapshot {0}\n  Location: {1} ({2})\n"
+            "  Captured: {3} tracks, {4} devices, {5} parameters, {6} cue points"
+        ).format(path.name, path.parent, where, len(state["tracks"]), n_dev, n_par, len(state["cue_points"]))
+    except Exception as e:
+        logger.error(f"Error saving snapshot: {str(e)}")
+        return f"Error saving snapshot: {str(e)}"
+
+
+@mcp.tool()
+def list_snapshots(ctx: Context) -> str:
+    """List snapshots saved for the open set, newest last."""
+    try:
+        snaps = _import_snapshots()
+        ableton = get_ableton_connection()
+        directory = _snapshot_directory(ableton, snaps)
+        files = snaps.list_snapshot_files(directory)
+        if not files:
+            return "No snapshots yet in {0}".format(directory)
+        lines = ["Snapshots in {0}:".format(directory)]
+        for f in files:
+            try:
+                data = snaps.load_snapshot(f)
+                note = " - {0}".format(data["note"]) if data.get("note") else ""
+                lines.append("  {0}  ({1} tracks){2}".format(f.name, len(data["tracks"]), note))
+            except Exception:
+                lines.append("  {0}  (unreadable)".format(f.name))
+        return "\n".join(lines)
+    except Exception as e:
+        logger.error(f"Error listing snapshots: {str(e)}")
+        return f"Error listing snapshots: {str(e)}"
+
+
+@mcp.tool()
+def compare_snapshot(ctx: Context, name: str = "latest", max_lines: int = 60) -> str:
+    """Show what changed in the session since a snapshot (read-only).
+
+    Parameters:
+    - name: Snapshot file name, a unique part of it, or "latest".
+    - max_lines: Maximum number of differences to show.
+    """
+    try:
+        snaps = _import_snapshots()
+        ableton = get_ableton_connection()
+        directory = _snapshot_directory(ableton, snaps)
+        path = snaps.find_snapshot(directory, name)
+        old = snaps.load_snapshot(path)
+        new = _capture_session_state(ableton)
+        diff = snaps.diff_state(old, {"session": new["session"], "tracks": new["tracks"]})
+        if not diff:
+            return "No differences from {0}.".format(path.name)
+        shown = diff[:max(1, int(max_lines))]
+        lines = ["{0} difference(s) from {1}:".format(len(diff), path.name)] + ["  " + d for d in shown]
+        if len(diff) > len(shown):
+            lines.append("  ... {0} more (raise max_lines)".format(len(diff) - len(shown)))
+        return "\n".join(lines)
+    except Exception as e:
+        logger.error(f"Error comparing snapshot: {str(e)}")
+        return f"Error comparing snapshot: {str(e)}"
+
+
+@mcp.tool()
+def restore_snapshot(ctx: Context, name: str = "latest", apply: bool = False, max_lines: int = 60) -> str:
+    """Restore names, volume, pan and plugin parameters from a snapshot.
+
+    Dry run by default: lists what would change and changes nothing. Pass apply=True
+    to make the changes. Tip: save_snapshot first so the restore itself can be undone.
+    Mute/solo/arm, device chain changes, routing and automation are not restored;
+    anything skipped is listed.
+
+    Parameters:
+    - name: Snapshot file name, a unique part of it, or "latest".
+    - apply: If True, apply the changes; otherwise only preview them.
+    - max_lines: Maximum number of planned changes to show.
+    """
+    try:
+        snaps = _import_snapshots()
+        ableton = get_ableton_connection()
+        directory = _snapshot_directory(ableton, snaps)
+        path = snaps.find_snapshot(directory, name)
+        snap = snaps.load_snapshot(path)
+        current = _capture_session_state(ableton)
+        ops, skipped = snaps.plan_restore(snap, {"session": current["session"], "tracks": current["tracks"]})
+
+        lines = []
+        if not apply:
+            lines.append("DRY RUN - nothing changed. {0} change(s) planned from {1}:".format(len(ops), path.name))
+            shown = ops[:max(1, int(max_lines))]
+            lines.extend("  " + o["describe"] for o in shown)
+            if len(ops) > len(shown):
+                lines.append("  ... {0} more (raise max_lines)".format(len(ops) - len(shown)))
+        else:
+            done, failed = 0, []
+            for o in ops:
+                try:
+                    ti = o["track_number"] - 1
+                    if o["op"] == "set_track_name":
+                        ableton.send_command("set_track_name", {"track_index": ti, "name": o["name"]})
+                    elif o["op"] == "set_track_volume":
+                        ableton.send_command("set_track_volume", {"track_index": ti, "volume": o["value"]})
+                    elif o["op"] == "set_track_panning":
+                        ableton.send_command("set_track_panning", {"track_index": ti, "panning": o["value"]})
+                    elif o["op"] == "set_device_parameter":
+                        ableton.send_command("set_device_parameter", {
+                            "track_index": ti,
+                            "device_index": o["device_number"] - 1,
+                            "chain_index": None,
+                            "parameter_name": None,
+                            "parameter_index": o["parameter_index"],
+                            "value": o["value"],
+                        })
+                    done += 1
+                except Exception as op_err:
+                    failed.append("{0} ({1})".format(o["describe"], op_err))
+            lines.append("Applied {0} of {1} change(s) from {2}.".format(done, len(ops), path.name))
+            lines.extend("  FAILED: " + f for f in failed[:20])
+        if skipped:
+            lines.append("Skipped:")
+            lines.extend("  " + s_ for s_ in skipped[:30])
+        return "\n".join(lines)
+    except Exception as e:
+        logger.error(f"Error restoring snapshot: {str(e)}")
+        return f"Error restoring snapshot: {str(e)}"
 
 
 @mcp.tool()

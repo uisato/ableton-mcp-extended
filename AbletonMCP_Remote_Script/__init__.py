@@ -572,6 +572,8 @@ class AbletonMCP(ControlSurface):
                 "signature_denominator": self._song.signature_denominator,
                 "track_count": len(self._song.tracks),
                 "return_track_count": len(self._song.return_tracks),
+                # Path of the saved .als; empty for a set that was never saved.
+                "file_path": getattr(self._song, "file_path", "") or "",
                 "master_track": {
                     "name": "Master",
                     "volume": self._song.master_track.mixer_device.volume.value,
