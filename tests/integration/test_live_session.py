@@ -178,6 +178,18 @@ def _first_return(server, ctx):
     return number, json.loads(server.get_track_info(ctx, number))
 
 
+_RETURN_PREFIX = re.compile(r"^[A-Z]-")
+
+
+def _without_return_prefix(name):
+    """Live shows return tracks as 'A-<name>' and adds the 'A-' itself.
+
+    Setting a return track's name to 'A-Reverb' therefore gives 'A-A-Reverb';
+    set 'Reverb' instead. This strips the prefix Live added to a name we read.
+    """
+    return _RETURN_PREFIX.sub("", name, count=1)
+
+
 def _device_names(server, ctx, number):
     info = json.loads(server.get_track_info(ctx, number))
     return [d["name"] for d in info["devices"]]
@@ -186,17 +198,18 @@ def _device_names(server, ctx, number):
 class TestReturnTrackEditing:
     def test_rename_return_track_and_restore(self, server, ctx):
         number, original = _first_return(server, ctx)
-        original_name = original["name"]
+        original_name = original["name"]          # e.g. "A-Reverb"
+        base_name = _without_return_prefix(original_name)    # e.g. "Reverb"
         original_devices = [d["name"] for d in original["devices"]]
-        temp_name = original_name + "_tmp"
         try:
-            reply = server.set_track_name(ctx, number, temp_name)
+            # Live adds the "A-" prefix itself, so pass the name without it.
+            reply = server.set_track_name(ctx, number, base_name + "_tmp")
             assert "Error" not in reply, reply
             renamed = json.loads(server.get_track_info(ctx, number))
-            assert renamed["name"] == temp_name
+            assert renamed["name"] == original_name + "_tmp"
             assert renamed["is_return_track"] is True
         finally:
-            server.set_track_name(ctx, number, original_name)
+            server.set_track_name(ctx, number, base_name)
         restored = json.loads(server.get_track_info(ctx, number))
         assert restored["name"] == original_name
         assert [d["name"] for d in restored["devices"]] == original_devices
