@@ -887,6 +887,64 @@ def _plugin_match_score(plugin_name: str, query: str) -> int:
     return 0
 
 
+# Preferred plugin formats when the same plugin appears more than once in Live's
+# browser (lower index wins). VST3 first: it exposes the full parameter list.
+_PLUGIN_FORMAT_PREFERENCE = ["VST3", "AUv2", "VST", "AUv3"]
+
+
+def _plugin_identity_from_path(path: str) -> Dict[str, str]:
+    """Derive format and vendor from a browser path like 'plugins/VST3/FabFilter/Pro-Q 4'."""
+    parts = [p for p in (path or "").split("/") if p]
+    fmt = parts[1] if len(parts) >= 3 else ""
+    vendor = parts[2] if len(parts) >= 4 else ""
+    return {"format": fmt, "vendor": vendor}
+
+
+def _plugin_format_rank(plugin: Dict[str, Any]) -> int:
+    fmt = plugin.get("format", "")
+    try:
+        return _PLUGIN_FORMAT_PREFERENCE.index(fmt)
+    except ValueError:
+        return len(_PLUGIN_FORMAT_PREFERENCE)
+
+
+def _plugin_query_score(plugin: Dict[str, Any], query: str) -> int:
+    """Score a plugin against a query using its name, then 'vendor name', then vendor alone."""
+    name = plugin.get("name", "")
+    vendor = plugin.get("vendor", "")
+    best = _plugin_match_score(name, query)
+    if vendor:
+        best = max(best, _plugin_match_score("{0} {1}".format(vendor, name), query) - 1)
+        norm_vendor = _normalize_plugin_search_text(vendor)
+        norm_query = _normalize_plugin_search_text(query)
+        if norm_query and (norm_vendor == norm_query or norm_vendor.startswith(norm_query)):
+            best = max(best, 500)  # vendor-only query lists that vendor's plugins
+    return best
+
+
+def _plugin_sort_key(score: int, plugin: Dict[str, Any]):
+    return (
+        -score,
+        _plugin_format_rank(plugin),
+        _normalize_plugin_search_text(plugin.get("vendor", "")),
+        _normalize_plugin_search_text(plugin.get("name", "")),
+    )
+
+
+def _dedupe_plugin_formats(plugins: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep one entry per (vendor, name), preferring the best format."""
+    best: Dict[tuple, Dict[str, Any]] = {}
+    for plugin in plugins:
+        key = (
+            _normalize_plugin_search_text(plugin.get("vendor", "")),
+            _normalize_plugin_search_text(plugin.get("name", "")),
+        )
+        current = best.get(key)
+        if current is None or _plugin_format_rank(plugin) < _plugin_format_rank(current):
+            best[key] = plugin
+    return list(best.values())
+
+
 def _collect_external_plugins_from_root(
     ableton: AbletonConnection,
     root_path: str,
@@ -928,12 +986,15 @@ def _collect_external_plugins_from_root(
             uri = item.get("uri")
 
             if is_loadable and uri:
+                identity = _plugin_identity_from_path(child_path)
                 plugins.append({
                     "name": name,
                     "uri": uri,
                     "path": child_path,
                     "is_device": bool(item.get("is_device", False)),
                     "root": root_path,
+                    "format": identity["format"],
+                    "vendor": identity["vendor"],
                 })
 
             if is_folder and depth < max_depth:
@@ -1003,33 +1064,58 @@ def list_external_plugins(
     query: str = "",
     max_results: int = 50,
     refresh_cache: bool = False,
+    include_duplicates: bool = False,
+    summary: bool = False,
 ) -> str:
-    """List discovered external plugins (VST/AU), optionally filtered by name query.
+    """List external plugins (VST3/AU/VST) that Live's browser exposes.
+
+    Matches plugin names and vendor folders, so "FabFilter", "Soundtoys" or
+    "Kilohearts" list everything from that vendor. Only plugins Live itself has
+    scanned appear; if one is missing, rescan in Live (Preferences > Plug-ins).
 
     Parameters:
-    - query: Optional case-insensitive search string.
+    - query: Optional case-insensitive search (plugin name and/or vendor).
     - max_results: Maximum number of plugins to display.
-    - refresh_cache: If True, force a rescan instead of using cached results.
+    - refresh_cache: If True, re-read Live's browser instead of using the cache.
+    - include_duplicates: If True, show every format copy (VST3, AUv2, ...) of a plugin.
+      By default only the preferred format per plugin is shown (VST3 first).
+    - summary: If True, show plugin counts per vendor instead of a plugin list.
     """
     try:
         ableton = get_ableton_connection()
         plugins = _get_cached_external_plugins(ableton, force_refresh=refresh_cache)
+        if not include_duplicates:
+            plugins = _dedupe_plugin_formats(plugins)
 
         if query:
             scored = []
             for plugin in plugins:
-                score = _plugin_match_score(plugin.get("name", ""), query)
+                score = _plugin_query_score(plugin, query)
                 if score > 0:
                     scored.append((score, plugin))
-            scored.sort(key=lambda x: (-x[0], _normalize_plugin_search_text(x[1].get("name", ""))))
+            scored.sort(key=lambda x: _plugin_sort_key(x[0], x[1]))
             filtered = [item for _, item in scored]
         else:
-            filtered = plugins
+            filtered = sorted(plugins, key=lambda p: _plugin_sort_key(0, p))
 
         if not filtered:
             if query:
-                return "No external plugins matched query '{0}'.".format(query)
+                return (
+                    "No external plugins matched query '{0}'. If it is installed, Live may "
+                    "not have scanned it yet (Preferences > Plug-ins > Rescan)."
+                ).format(query)
             return "No external plugins were discovered."
+
+        if summary:
+            counts: Dict[str, int] = {}
+            for plugin in filtered:
+                key = plugin.get("vendor") or "(no vendor folder)"
+                counts[key] = counts.get(key, 0) + 1
+            lines = ["External plugins by vendor: {0} plugins, {1} vendors".format(
+                len(filtered), len(counts)), ""]
+            for vendor in sorted(counts, key=lambda v: v.lower()):
+                lines.append("  {0}: {1}".format(vendor, counts[vendor]))
+            return "\n".join(lines)
 
         max_results = max(1, int(max_results))
         shown = filtered[:max_results]
@@ -1038,10 +1124,15 @@ def list_external_plugins(
             "",
         ]
         for idx, plugin in enumerate(shown, start=1):
+            vendor = plugin.get("vendor", "")
+            fmt = plugin.get("format", "")
+            tag = " [{0}]".format(fmt) if fmt else ""
             lines.append(
-                "  {0}. {1} (path: {2})".format(
+                "  {0}. {1}{2}{3} (path: {4})".format(
                     idx,
+                    "{0} - ".format(vendor) if vendor else "",
                     plugin.get("name", "Unknown"),
+                    tag,
                     plugin.get("path", "?"),
                 )
             )
@@ -1081,15 +1172,16 @@ def load_external_plugin(
         ti = _to_zero_based(track_index, "track_index")
         plugins = _get_cached_external_plugins(ableton, force_refresh=refresh_cache)
 
+        plugins = _dedupe_plugin_formats(plugins)
         scored = []
         for plugin in plugins:
-            score = _plugin_match_score(plugin.get("name", ""), plugin_name)
+            score = _plugin_query_score(plugin, plugin_name)
             if exact_match and score < 1000:
                 continue
             if score > 0:
                 scored.append((score, plugin))
 
-        scored.sort(key=lambda x: (-x[0], _normalize_plugin_search_text(x[1].get("name", ""))))
+        scored.sort(key=lambda x: _plugin_sort_key(x[0], x[1]))
         if not scored:
             return (
                 "No external plugin matched '{0}'. Try list_external_plugins(query='{0}') "
@@ -1101,7 +1193,11 @@ def load_external_plugin(
 
         # For non-exact lookup, avoid guessing when multiple strongest candidates exist.
         if len(top_plugins) > 1 and top_score < 1000:
-            options = ", ".join(p.get("name", "?") for p in top_plugins[:5])
+            options = ", ".join(
+                "{0} - {1}".format(p.get("vendor", ""), p.get("name", "?")) if p.get("vendor")
+                else p.get("name", "?")
+                for p in top_plugins[:5]
+            )
             return (
                 "Multiple plugins match '{0}': {1}. "
                 "Please be more specific or set exact_match=True."
