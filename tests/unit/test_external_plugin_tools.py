@@ -385,3 +385,102 @@ class TestLoadExternalPlugin:
             if c[0][0] == "get_browser_items_at_path"
         ]
         assert len(discover_calls) == 1
+
+
+def _vendor_tree():
+    """Browser tree shaped like Live's: plugins/<format>/<vendor>/<plugin>."""
+    def plugin(name, uri):
+        return {"name": name, "is_folder": False, "is_device": False, "is_loadable": True, "uri": uri}
+
+    def folder(name):
+        return {"name": name, "is_folder": True, "is_device": False, "is_loadable": False, "uri": "uri:" + name}
+
+    return {
+        "plugins": {"path": "plugins", "items": [folder("AUv2"), folder("VST3")]},
+        "plugins/VST3": {"path": "plugins/VST3", "items": [folder("FabFilter"), folder("Kilohearts")]},
+        "plugins/AUv2": {"path": "plugins/AUv2", "items": [folder("FabFilter")]},
+        "plugins/VST3/FabFilter": {"path": "plugins/VST3/FabFilter", "items": [
+            plugin("Pro-Q 4", "uri:vst3:proq4"), plugin("Pro-C 3", "uri:vst3:proc3")]},
+        "plugins/AUv2/FabFilter": {"path": "plugins/AUv2/FabFilter", "items": [
+            plugin("Pro-Q 4", "uri:au:proq4")]},
+        "plugins/VST3/Kilohearts": {"path": "plugins/VST3/Kilohearts", "items": [
+            plugin("kHs Delay", "uri:khs:delay")]},
+    }
+
+
+def _vendor_connection(mock_conn):
+    mock_ableton = MagicMock()
+    tree = _vendor_tree()
+
+    def side_effect(command, params=None):
+        if command == "get_browser_items_at_path":
+            return _browser_response_for(params.get("path", ""), tree)
+        if command == "load_browser_item":
+            return {"loaded": True, "item_name": "Loaded"}
+        raise AssertionError("Unexpected command: {0}".format(command))
+
+    mock_ableton.send_command.side_effect = side_effect
+    mock_conn.return_value = mock_ableton
+    return mock_ableton
+
+
+class TestVendorAwareDiscovery:
+    """Vendor folders are searchable, and duplicate formats are collapsed."""
+
+    @patch('MCP_Server.server.get_ableton_connection')
+    def test_vendor_only_query_lists_vendor_plugins(self, mock_conn):
+        _vendor_connection(mock_conn)
+        result = list_external_plugins(MagicMock(), query="FabFilter")
+        assert "Pro-Q 4" in result
+        assert "Pro-C 3" in result
+        assert "kHs Delay" not in result
+
+    @patch('MCP_Server.server.get_ableton_connection')
+    def test_vendor_and_name_query(self, mock_conn):
+        _vendor_connection(mock_conn)
+        result = list_external_plugins(MagicMock(), query="fabfilter pro q")
+        assert "Pro-Q 4" in result
+        assert "Pro-C 3" not in result
+
+    @patch('MCP_Server.server.get_ableton_connection')
+    def test_duplicates_hidden_by_default_and_vst3_preferred(self, mock_conn):
+        _vendor_connection(mock_conn)
+        result = list_external_plugins(MagicMock(), query="Pro-Q")
+        assert "1 total, showing 1" in result  # AUv2 copy collapsed into the VST3 one
+        assert "[VST3]" in result
+        assert "[AUv2]" not in result
+
+    @patch('MCP_Server.server.get_ableton_connection')
+    def test_include_duplicates_shows_every_format(self, mock_conn):
+        _vendor_connection(mock_conn)
+        result = list_external_plugins(MagicMock(), query="Pro-Q", include_duplicates=True)
+        assert "[VST3]" in result
+        assert "[AUv2]" in result
+
+    @patch('MCP_Server.server.get_ableton_connection')
+    def test_summary_counts_plugins_per_vendor(self, mock_conn):
+        _vendor_connection(mock_conn)
+        result = list_external_plugins(MagicMock(), summary=True)
+        assert "FabFilter: 2" in result
+        assert "Kilohearts: 1" in result
+
+    @patch('MCP_Server.server.get_ableton_connection')
+    def test_load_prefers_vst3_over_au_copy(self, mock_conn):
+        mock_ableton = _vendor_connection(mock_conn)
+        result = load_external_plugin(MagicMock(), track_index=1, plugin_name="Pro-Q 4", exact_match=True)
+        assert "Loaded external plugin" in result
+        load_calls = [c for c in mock_ableton.send_command.call_args_list if c[0][0] == "load_browser_item"]
+        assert load_calls[0][0][1]["item_uri"] == "uri:vst3:proq4"
+
+    @patch('MCP_Server.server.get_ableton_connection')
+    def test_load_by_vendor_and_name(self, mock_conn):
+        mock_ableton = _vendor_connection(mock_conn)
+        result = load_external_plugin(MagicMock(), track_index=1, plugin_name="Kilohearts kHs Delay")
+        assert "Loaded external plugin 'kHs Delay'" in result
+
+    @patch('MCP_Server.server.get_ableton_connection')
+    def test_unmatched_query_hints_at_rescan(self, mock_conn):
+        _vendor_connection(mock_conn)
+        result = list_external_plugins(MagicMock(), query="Phase Plant")
+        assert "No external plugins matched" in result
+        assert "Rescan" in result

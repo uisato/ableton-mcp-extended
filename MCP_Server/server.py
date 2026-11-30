@@ -239,6 +239,32 @@ def _optional_to_zero_based(index: int, field_name: str = "index") -> int | None
     return index - 1
 
 
+def _import_plugin_aliases():
+    """Return the plugin_aliases module under either launch style.
+
+    Try the sibling-module import first. When the server runs as a script
+    the ``MCP_Server`` folder is on sys.path, and if the package is also
+    importable (for example after ``pip install -e .``) a package-qualified
+    import would load server.py a second time as ``MCP_Server.server``,
+    because ``MCP_Server/__init__.py`` imports it. Fall back to the package
+    import when the sibling import is not possible (package-style use).
+    """
+    try:
+        import plugin_aliases
+    except ImportError:
+        from MCP_Server import plugin_aliases
+    return plugin_aliases
+
+
+def _import_snapshots():
+    """Return the snapshots module under either launch style (see _import_plugin_aliases)."""
+    try:
+        import snapshots
+    except ImportError:
+        from MCP_Server import snapshots
+    return snapshots
+
+
 # Parameter normalization utilities
 
 
@@ -397,8 +423,12 @@ def get_track_info(ctx: Context, track_index: int) -> str:
     """
     Get detailed information about a specific track in Ableton.
 
+    Return tracks come after session tracks and report "is_return_track": true
+    with no clip slots. "track_number" is the 1-based number to pass back to
+    other tools; "index" is the Remote Script's 0-based index.
+
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     """
     try:
         ableton = get_ableton_connection()
@@ -432,7 +462,7 @@ def set_track_name(ctx: Context, track_index: int, name: str) -> str:
     Set the name of a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - name: The new name for the track.
     """
     try:
@@ -465,18 +495,13 @@ def get_track_volume(ctx: Context, track_index: int) -> str:
         name = result.get("track_name", "?")
         vol_min = result.get("volume_min", 0)
         vol_max = result.get("volume_max", 1)
-        # Approximate dB: unity is at 0.85 normalized
-        unity = 0.85
-        if vol > 0:
-            import math
-            db_approx = 20 * math.log10(vol / unity) if vol > 0 else -float('inf')
-            db_str = f"{db_approx:+.1f} dB" if vol > 0 else "-inf dB"
-        else:
-            db_str = "-inf dB"
+        # Live's own fader readout (e.g. "-3.2 dB"); never approximated here
+        display = result.get("volume_display")
+        display_str = f" (Live shows {display})" if display else ""
         pan_str = "center" if abs(pan) < 0.01 else (f"{abs(pan):.2f} {'L' if pan < 0 else 'R'}")
         return (
             f"Track '{name}':\n"
-            f"  Volume: {vol:.4f} (range {vol_min:.2f}–{vol_max:.2f}) ≈ {db_str}\n"
+            f"  Volume: {vol:.4f} (range {vol_min:.2f}–{vol_max:.2f}){display_str}\n"
             f"  Panning: {pan:.4f} ({pan_str})\n"
             f"  Unity gain (0 dB) = 0.85"
         )
@@ -509,10 +534,10 @@ def set_track_volume(ctx: Context, track_index: int, volume: float) -> str:
         })
         name = result.get("track_name", "?")
         vol = result.get("volume", volume)
-        import math
-        unity = 0.85
-        db_str = f"{20 * math.log10(vol / unity):+.1f} dB" if vol > 0 else "-inf dB"
-        return f"Set '{name}' fader to {vol:.4f} (≈ {db_str})"
+        # Live's own fader readout (e.g. "-3.2 dB"); never approximated here
+        display = result.get("volume_display")
+        display_str = f" (Live shows {display})" if display else ""
+        return f"Set '{name}' fader to {vol:.4f}{display_str}"
     except Exception as e:
         logger.error(f"Error setting track volume: {str(e)}")
         return f"Error setting track volume: {str(e)}"
@@ -642,7 +667,7 @@ def load_instrument_or_effect(ctx: Context, track_index: int, uri: str) -> str:
     Load an instrument or effect onto a track using its URI.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - uri: The URI of the instrument or effect to load (e.g., 'query:Synths#Instrument%20Rack:Bass:FileId_5116').
     """
     try:
@@ -660,7 +685,9 @@ def load_instrument_or_effect(ctx: Context, track_index: int, uri: str) -> str:
                 return f"Loaded instrument with URI '{uri}' on track {track_index}. New devices: {', '.join(new_devices)}"
             else:
                 devices = result.get("devices_after", [])
-                return f"Loaded instrument with URI '{uri}' on track {track_index}. Devices on track: {', '.join(devices)}"
+                if devices:
+                    return f"Loaded instrument with URI '{uri}' on track {track_index}. Devices on track: {', '.join(devices)}"
+                return f"Loaded instrument with URI '{uri}' on track {track_index}."
         else:
             return f"Failed to load instrument with URI '{uri}'"
     except Exception as e:
@@ -869,6 +896,64 @@ def _plugin_match_score(plugin_name: str, query: str) -> int:
     return 0
 
 
+# Preferred plugin formats when the same plugin appears more than once in Live's
+# browser (lower index wins). VST3 first: it exposes the full parameter list.
+_PLUGIN_FORMAT_PREFERENCE = ["VST3", "AUv2", "VST", "AUv3"]
+
+
+def _plugin_identity_from_path(path: str) -> Dict[str, str]:
+    """Derive format and vendor from a browser path like 'plugins/VST3/FabFilter/Pro-Q 4'."""
+    parts = [p for p in (path or "").split("/") if p]
+    fmt = parts[1] if len(parts) >= 3 else ""
+    vendor = parts[2] if len(parts) >= 4 else ""
+    return {"format": fmt, "vendor": vendor}
+
+
+def _plugin_format_rank(plugin: Dict[str, Any]) -> int:
+    fmt = plugin.get("format", "")
+    try:
+        return _PLUGIN_FORMAT_PREFERENCE.index(fmt)
+    except ValueError:
+        return len(_PLUGIN_FORMAT_PREFERENCE)
+
+
+def _plugin_query_score(plugin: Dict[str, Any], query: str) -> int:
+    """Score a plugin against a query using its name, then 'vendor name', then vendor alone."""
+    name = plugin.get("name", "")
+    vendor = plugin.get("vendor", "")
+    best = _plugin_match_score(name, query)
+    if vendor:
+        best = max(best, _plugin_match_score("{0} {1}".format(vendor, name), query) - 1)
+        norm_vendor = _normalize_plugin_search_text(vendor)
+        norm_query = _normalize_plugin_search_text(query)
+        if norm_query and (norm_vendor == norm_query or norm_vendor.startswith(norm_query)):
+            best = max(best, 500)  # vendor-only query lists that vendor's plugins
+    return best
+
+
+def _plugin_sort_key(score: int, plugin: Dict[str, Any]):
+    return (
+        -score,
+        _plugin_format_rank(plugin),
+        _normalize_plugin_search_text(plugin.get("vendor", "")),
+        _normalize_plugin_search_text(plugin.get("name", "")),
+    )
+
+
+def _dedupe_plugin_formats(plugins: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Keep one entry per (vendor, name), preferring the best format."""
+    best: Dict[tuple, Dict[str, Any]] = {}
+    for plugin in plugins:
+        key = (
+            _normalize_plugin_search_text(plugin.get("vendor", "")),
+            _normalize_plugin_search_text(plugin.get("name", "")),
+        )
+        current = best.get(key)
+        if current is None or _plugin_format_rank(plugin) < _plugin_format_rank(current):
+            best[key] = plugin
+    return list(best.values())
+
+
 def _collect_external_plugins_from_root(
     ableton: AbletonConnection,
     root_path: str,
@@ -910,12 +995,15 @@ def _collect_external_plugins_from_root(
             uri = item.get("uri")
 
             if is_loadable and uri:
+                identity = _plugin_identity_from_path(child_path)
                 plugins.append({
                     "name": name,
                     "uri": uri,
                     "path": child_path,
                     "is_device": bool(item.get("is_device", False)),
                     "root": root_path,
+                    "format": identity["format"],
+                    "vendor": identity["vendor"],
                 })
 
             if is_folder and depth < max_depth:
@@ -985,33 +1073,58 @@ def list_external_plugins(
     query: str = "",
     max_results: int = 50,
     refresh_cache: bool = False,
+    include_duplicates: bool = False,
+    summary: bool = False,
 ) -> str:
-    """List discovered external plugins (VST/AU), optionally filtered by name query.
+    """List external plugins (VST3/AU/VST) that Live's browser exposes.
+
+    Matches plugin names and vendor folders, so "FabFilter", "Soundtoys" or
+    "Kilohearts" list everything from that vendor. Only plugins Live itself has
+    scanned appear; if one is missing, rescan in Live (Preferences > Plug-ins).
 
     Parameters:
-    - query: Optional case-insensitive search string.
+    - query: Optional case-insensitive search (plugin name and/or vendor).
     - max_results: Maximum number of plugins to display.
-    - refresh_cache: If True, force a rescan instead of using cached results.
+    - refresh_cache: If True, re-read Live's browser instead of using the cache.
+    - include_duplicates: If True, show every format copy (VST3, AUv2, ...) of a plugin.
+      By default only the preferred format per plugin is shown (VST3 first).
+    - summary: If True, show plugin counts per vendor instead of a plugin list.
     """
     try:
         ableton = get_ableton_connection()
         plugins = _get_cached_external_plugins(ableton, force_refresh=refresh_cache)
+        if not include_duplicates:
+            plugins = _dedupe_plugin_formats(plugins)
 
         if query:
             scored = []
             for plugin in plugins:
-                score = _plugin_match_score(plugin.get("name", ""), query)
+                score = _plugin_query_score(plugin, query)
                 if score > 0:
                     scored.append((score, plugin))
-            scored.sort(key=lambda x: (-x[0], _normalize_plugin_search_text(x[1].get("name", ""))))
+            scored.sort(key=lambda x: _plugin_sort_key(x[0], x[1]))
             filtered = [item for _, item in scored]
         else:
-            filtered = plugins
+            filtered = sorted(plugins, key=lambda p: _plugin_sort_key(0, p))
 
         if not filtered:
             if query:
-                return "No external plugins matched query '{0}'.".format(query)
+                return (
+                    "No external plugins matched query '{0}'. If it is installed, Live may "
+                    "not have scanned it yet (Preferences > Plug-ins > Rescan)."
+                ).format(query)
             return "No external plugins were discovered."
+
+        if summary:
+            counts: Dict[str, int] = {}
+            for plugin in filtered:
+                key = plugin.get("vendor") or "(no vendor folder)"
+                counts[key] = counts.get(key, 0) + 1
+            lines = ["External plugins by vendor: {0} plugins, {1} vendors".format(
+                len(filtered), len(counts)), ""]
+            for vendor in sorted(counts, key=lambda v: v.lower()):
+                lines.append("  {0}: {1}".format(vendor, counts[vendor]))
+            return "\n".join(lines)
 
         max_results = max(1, int(max_results))
         shown = filtered[:max_results]
@@ -1020,10 +1133,15 @@ def list_external_plugins(
             "",
         ]
         for idx, plugin in enumerate(shown, start=1):
+            vendor = plugin.get("vendor", "")
+            fmt = plugin.get("format", "")
+            tag = " [{0}]".format(fmt) if fmt else ""
             lines.append(
-                "  {0}. {1} (path: {2})".format(
+                "  {0}. {1}{2}{3} (path: {4})".format(
                     idx,
+                    "{0} - ".format(vendor) if vendor else "",
                     plugin.get("name", "Unknown"),
+                    tag,
                     plugin.get("path", "?"),
                 )
             )
@@ -1050,7 +1168,7 @@ def load_external_plugin(
     """Load an external plugin onto a track by plugin name (no URI required).
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - plugin_name: Plugin name to match (e.g., "FabFilter Pro-Q 3").
     - exact_match: If True, require exact normalized name match.
     - refresh_cache: If True, force a rescan before matching.
@@ -1063,15 +1181,16 @@ def load_external_plugin(
         ti = _to_zero_based(track_index, "track_index")
         plugins = _get_cached_external_plugins(ableton, force_refresh=refresh_cache)
 
+        plugins = _dedupe_plugin_formats(plugins)
         scored = []
         for plugin in plugins:
-            score = _plugin_match_score(plugin.get("name", ""), plugin_name)
+            score = _plugin_query_score(plugin, plugin_name)
             if exact_match and score < 1000:
                 continue
             if score > 0:
                 scored.append((score, plugin))
 
-        scored.sort(key=lambda x: (-x[0], _normalize_plugin_search_text(x[1].get("name", ""))))
+        scored.sort(key=lambda x: _plugin_sort_key(x[0], x[1]))
         if not scored:
             return (
                 "No external plugin matched '{0}'. Try list_external_plugins(query='{0}') "
@@ -1083,7 +1202,11 @@ def load_external_plugin(
 
         # For non-exact lookup, avoid guessing when multiple strongest candidates exist.
         if len(top_plugins) > 1 and top_score < 1000:
-            options = ", ".join(p.get("name", "?") for p in top_plugins[:5])
+            options = ", ".join(
+                "{0} - {1}".format(p.get("vendor", ""), p.get("name", "?")) if p.get("vendor")
+                else p.get("name", "?")
+                for p in top_plugins[:5]
+            )
             return (
                 "Multiple plugins match '{0}': {1}. "
                 "Please be more specific or set exact_match=True."
@@ -1105,13 +1228,221 @@ def load_external_plugin(
         return f"Error loading external plugin: {str(e)}"
 
 
+# --- Session snapshots ---
+
+
+def _capture_session_state(ableton: AbletonConnection) -> Dict[str, Any]:
+    """Read tracks, devices and parameters from Live (sequential socket calls)."""
+    session = ableton.send_command("get_session_info")
+    total = int(session.get("track_count", 0)) + int(session.get("return_track_count", 0))
+    tracks: List[Dict[str, Any]] = []
+    for idx in range(total):
+        info = ableton.send_command("get_track_info", {"track_index": idx})
+        devices = []
+        for dev in info.get("devices", []):
+            params = ableton.send_command("get_device_parameters", {
+                "track_index": idx,
+                "device_index": dev["index"],
+                "show_all": True,
+            })
+            devices.append({
+                "index": dev["index"],
+                "name": dev.get("name"),
+                "class_name": dev.get("class_name"),
+                "type": dev.get("type"),
+                "parameters": [
+                    {
+                        "index": p["index"],
+                        "name": p["name"],
+                        "value": p.get("value"),
+                        "display_value": p.get("display_value"),
+                        "is_enabled": p.get("is_enabled", True),
+                    }
+                    for p in params.get("parameters", [])
+                ],
+            })
+        tracks.append({
+            "index": info.get("index", idx),
+            "track_number": info.get("track_number", idx + 1),
+            "name": info.get("name"),
+            "is_return_track": bool(info.get("is_return_track", False)),
+            "is_audio_track": info.get("is_audio_track"),
+            "is_midi_track": info.get("is_midi_track"),
+            "is_group_track": info.get("is_group_track"),
+            "mute": info.get("mute"),
+            "solo": info.get("solo"),
+            "arm": info.get("arm"),
+            "volume": info.get("volume"),
+            "panning": info.get("panning"),
+            "devices": devices,
+        })
+    try:
+        cues = ableton.send_command("get_cue_points").get("cue_points", [])
+    except Exception:
+        cues = []
+    return {"session": session, "tracks": tracks, "cue_points": cues}
+
+
+def _snapshot_directory(ableton: AbletonConnection, snaps) -> Any:
+    session = ableton.send_command("get_session_info")
+    return snaps.snapshot_dir_for(session.get("file_path"))
+
+
+@mcp.tool()
+def save_snapshot(ctx: Context, label: str, note: str = "") -> str:
+    """Save a snapshot of the session to a snapshots/ folder next to the saved set.
+
+    Records tempo, every track's name/volume/pan/mute/solo/arm, each device chain
+    and all plugin parameter values (with Live's display strings), and cue points.
+    Not captured: audio, clips, automation, routing, colors. Unsaved sets fall back
+    to ~/Music/Ableton/mcp_snapshots/_unsaved.
+
+    Parameters:
+    - label: Short name for the snapshot (stored as snake_case).
+    - note: Optional free-text note stored with it.
+    """
+    try:
+        snaps = _import_snapshots()
+        ableton = get_ableton_connection()
+        state = _capture_session_state(ableton)
+        data = snaps.build_snapshot(label, note, state["session"], state["tracks"], state["cue_points"])
+        directory = snaps.snapshot_dir_for(state["session"].get("file_path"))
+        path = snaps.write_snapshot(directory, data, label)
+        n_dev = sum(len(t["devices"]) for t in state["tracks"])
+        n_par = sum(len(d["parameters"]) for t in state["tracks"] for d in t["devices"])
+        where = "next to your set" if state["session"].get("file_path") else "in the fallback folder (set is unsaved)"
+        return (
+            "Saved snapshot {0}\n  Location: {1} ({2})\n"
+            "  Captured: {3} tracks, {4} devices, {5} parameters, {6} cue points"
+        ).format(path.name, path.parent, where, len(state["tracks"]), n_dev, n_par, len(state["cue_points"]))
+    except Exception as e:
+        logger.error(f"Error saving snapshot: {str(e)}")
+        return f"Error saving snapshot: {str(e)}"
+
+
+@mcp.tool()
+def list_snapshots(ctx: Context) -> str:
+    """List snapshots saved for the open set, newest last."""
+    try:
+        snaps = _import_snapshots()
+        ableton = get_ableton_connection()
+        directory = _snapshot_directory(ableton, snaps)
+        files = snaps.list_snapshot_files(directory)
+        if not files:
+            return "No snapshots yet in {0}".format(directory)
+        lines = ["Snapshots in {0}:".format(directory)]
+        for f in files:
+            try:
+                data = snaps.load_snapshot(f)
+                note = " - {0}".format(data["note"]) if data.get("note") else ""
+                lines.append("  {0}  ({1} tracks){2}".format(f.name, len(data["tracks"]), note))
+            except Exception:
+                lines.append("  {0}  (unreadable)".format(f.name))
+        return "\n".join(lines)
+    except Exception as e:
+        logger.error(f"Error listing snapshots: {str(e)}")
+        return f"Error listing snapshots: {str(e)}"
+
+
+@mcp.tool()
+def compare_snapshot(ctx: Context, name: str = "latest", max_lines: int = 60) -> str:
+    """Show what changed in the session since a snapshot (read-only).
+
+    Parameters:
+    - name: Snapshot file name, a unique part of it, or "latest".
+    - max_lines: Maximum number of differences to show.
+    """
+    try:
+        snaps = _import_snapshots()
+        ableton = get_ableton_connection()
+        directory = _snapshot_directory(ableton, snaps)
+        path = snaps.find_snapshot(directory, name)
+        old = snaps.load_snapshot(path)
+        new = _capture_session_state(ableton)
+        diff = snaps.diff_state(old, {"session": new["session"], "tracks": new["tracks"]})
+        if not diff:
+            return "No differences from {0}.".format(path.name)
+        shown = diff[:max(1, int(max_lines))]
+        lines = ["{0} difference(s) from {1}:".format(len(diff), path.name)] + ["  " + d for d in shown]
+        if len(diff) > len(shown):
+            lines.append("  ... {0} more (raise max_lines)".format(len(diff) - len(shown)))
+        return "\n".join(lines)
+    except Exception as e:
+        logger.error(f"Error comparing snapshot: {str(e)}")
+        return f"Error comparing snapshot: {str(e)}"
+
+
+@mcp.tool()
+def restore_snapshot(ctx: Context, name: str = "latest", apply: bool = False, max_lines: int = 60) -> str:
+    """Restore names, volume, pan and plugin parameters from a snapshot.
+
+    Dry run by default: lists what would change and changes nothing. Pass apply=True
+    to make the changes. Tip: save_snapshot first so the restore itself can be undone.
+    Mute/solo/arm, device chain changes, routing and automation are not restored;
+    anything skipped is listed.
+
+    Parameters:
+    - name: Snapshot file name, a unique part of it, or "latest".
+    - apply: If True, apply the changes; otherwise only preview them.
+    - max_lines: Maximum number of planned changes to show.
+    """
+    try:
+        snaps = _import_snapshots()
+        ableton = get_ableton_connection()
+        directory = _snapshot_directory(ableton, snaps)
+        path = snaps.find_snapshot(directory, name)
+        snap = snaps.load_snapshot(path)
+        current = _capture_session_state(ableton)
+        ops, skipped = snaps.plan_restore(snap, {"session": current["session"], "tracks": current["tracks"]})
+
+        lines = []
+        if not apply:
+            lines.append("DRY RUN - nothing changed. {0} change(s) planned from {1}:".format(len(ops), path.name))
+            shown = ops[:max(1, int(max_lines))]
+            lines.extend("  " + o["describe"] for o in shown)
+            if len(ops) > len(shown):
+                lines.append("  ... {0} more (raise max_lines)".format(len(ops) - len(shown)))
+        else:
+            done, failed = 0, []
+            for o in ops:
+                try:
+                    ti = o["track_number"] - 1
+                    if o["op"] == "set_track_name":
+                        ableton.send_command("set_track_name", {"track_index": ti, "name": o["name"]})
+                    elif o["op"] == "set_track_volume":
+                        ableton.send_command("set_track_volume", {"track_index": ti, "volume": o["value"]})
+                    elif o["op"] == "set_track_panning":
+                        ableton.send_command("set_track_panning", {"track_index": ti, "panning": o["value"]})
+                    elif o["op"] == "set_device_parameter":
+                        ableton.send_command("set_device_parameter", {
+                            "track_index": ti,
+                            "device_index": o["device_number"] - 1,
+                            "chain_index": None,
+                            "parameter_name": None,
+                            "parameter_index": o["parameter_index"],
+                            "value": o["value"],
+                        })
+                    done += 1
+                except Exception as op_err:
+                    failed.append("{0} ({1})".format(o["describe"], op_err))
+            lines.append("Applied {0} of {1} change(s) from {2}.".format(done, len(ops), path.name))
+            lines.extend("  FAILED: " + f for f in failed[:20])
+        if skipped:
+            lines.append("Skipped:")
+            lines.extend("  " + s_ for s_ in skipped[:30])
+        return "\n".join(lines)
+    except Exception as e:
+        logger.error(f"Error restoring snapshot: {str(e)}")
+        return f"Error restoring snapshot: {str(e)}"
+
+
 @mcp.tool()
 def load_drum_kit(ctx: Context, track_index: int, rack_uri: str, kit_path: str) -> str:
     """
     Load a drum rack and then load a specific drum kit into it.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - rack_uri: The URI of the drum rack to load (e.g., 'Drums/Drum Rack').
     - kit_path: Path to the drum kit inside the browser (e.g., 'drums/acoustic/kit1').
     """
@@ -1684,7 +2015,7 @@ def get_device_parameters(
     """List parameters for a device on a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number on the track (1-based, default 1).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain).
     - category: Filter by category name (returns detail for that category).
@@ -1694,7 +2025,9 @@ def get_device_parameters(
     Specify category or show_all=True for full parameter details.
     """
     try:
-        from MCP_Server.plugin_aliases import get_categories, get_alias_for_param
+        _aliases = _import_plugin_aliases()
+        get_categories = _aliases.get_categories
+        get_alias_for_param = _aliases.get_alias_for_param
 
         ableton = get_ableton_connection()
         ti = _to_zero_based(track_index, "track_index")
@@ -1776,7 +2109,7 @@ def set_device_parameter(
     """Set a device parameter value.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based, default 1).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain).
     - parameter_name: Parameter name, friendly alias, or partial match.
@@ -1784,7 +2117,7 @@ def set_device_parameter(
     - value: Normalized value 0.0-1.0.
     """
     try:
-        from MCP_Server.plugin_aliases import resolve_alias
+        resolve_alias = _import_plugin_aliases().resolve_alias
 
         ableton = get_ableton_connection()
         ti = _to_zero_based(track_index, "track_index")
@@ -1819,11 +2152,31 @@ def set_device_parameter(
         })
 
         param_name = result.get("parameter_name", "?")
-        display = result.get("display_value", "?")
         new_val = result.get("new_value", value)
         clamped = result.get("clamped", False)
 
-        msg = "Set {0} to {1} (normalized {2})".format(param_name, display, round(new_val, 2))
+        # The display string in the write's own reply can be one write stale
+        # (some plugins refresh it only after it has been read), so read it
+        # again with one extra round trip. If that fails, omit it rather than
+        # print a stale value.
+        display = None
+        try:
+            fresh = ableton.send_command("get_device_parameter_display", {
+                "track_index": ti,
+                "device_index": di,
+                "chain_index": ci,
+                # Mirror how the write picked the parameter: name wins over index.
+                "parameter_name": param_name if resolved_name else None,
+                "parameter_index": pi,
+            })
+            display = fresh.get("display_value")
+        except Exception as e:
+            logger.warning(f"Could not re-read parameter display: {str(e)}")
+
+        if display:
+            msg = "Set {0} to {1} (normalized {2})".format(param_name, display, round(new_val, 2))
+        else:
+            msg = "Set {0} (normalized {1})".format(param_name, round(new_val, 2))
         if alias_used:
             msg += " [alias: {0}]".format(alias_used)
         if clamped:
@@ -1845,7 +2198,7 @@ def enable_device(
     """Enable (activate) a device on a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based). Use 0 if using device_name.
     - device_name: Device name (alternative to device_index).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain).
@@ -1864,7 +2217,7 @@ def disable_device(
     """Disable (bypass) a device on a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based). Use 0 if using device_name.
     - device_name: Device name (alternative to device_index).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain).
@@ -1920,7 +2273,7 @@ def get_chain_info(
     """List chains in a rack device, or devices within a specific chain.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based, default 1).
     - chain_index: Chain number (1-based) to drill into. 0 = list all chains.
     """
@@ -1969,7 +2322,7 @@ def get_drum_pad_info(ctx: Context, track_index: int, device_index: int = 1) -> 
     """List filled drum pads in a Drum Rack.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based, default 1).
     """
     try:
@@ -2010,7 +2363,7 @@ def delete_device(
     """Delete a device from a track.
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based).
     - device_name: Device name (alternative to device_index).
     """
@@ -2138,7 +2491,7 @@ def navigate_device_preset(
     """Navigate device presets (next/previous/current).
 
     Parameters:
-    - track_index: Track number (1-based).
+    - track_index: Track number (1-based). Return tracks come after session tracks.
     - device_index: Device number (1-based, default 1).
     - chain_index: Chain number inside a rack (1-based, 0 = no chain).
     - direction: "next", "previous", or "current".

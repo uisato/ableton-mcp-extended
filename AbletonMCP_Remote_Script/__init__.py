@@ -452,6 +452,13 @@ class AbletonMCP(ControlSurface):
                 ci = params.get("chain_index", None)
                 show_all = params.get("show_all", False)
                 response["result"] = self._get_device_parameters(ti, di, ci, show_all)
+            elif command_type == "get_device_parameter_display":
+                ti = params.get("track_index", 0)
+                di = params.get("device_index", 0)
+                ci = params.get("chain_index", None)
+                pn = params.get("parameter_name", None)
+                pi = params.get("parameter_index", None)
+                response["result"] = self._get_device_parameter_display(ti, di, ci, pn, pi)
             elif command_type == "get_chain_info":
                 ti = params.get("track_index", 0)
                 di = params.get("device_index", 0)
@@ -565,6 +572,8 @@ class AbletonMCP(ControlSurface):
                 "signature_denominator": self._song.signature_denominator,
                 "track_count": len(self._song.tracks),
                 "return_track_count": len(self._song.return_tracks),
+                # Path of the saved .als; empty for a set that was never saved.
+                "file_path": getattr(self._song, "file_path", "") or "",
                 "master_track": {
                     "name": "Master",
                     "volume": self._song.master_track.mixer_device.volume.value,
@@ -577,16 +586,24 @@ class AbletonMCP(ControlSurface):
             raise
     
     def _get_track_info(self, track_index):
-        """Get information about a track"""
+        """Get information about a track.
+
+        track_index is 0-based; return tracks come after session tracks
+        (same resolution as get_track_volume).
+        """
         try:
-            if track_index < 0 or track_index >= len(self._song.tracks):
-                raise IndexError("Track index out of range")
+            session_count = len(self._song.tracks)
+            all_tracks = list(self._song.tracks) + list(self._song.return_tracks)
+            if track_index < 0 or track_index >= len(all_tracks):
+                raise IndexError("Track index {0} out of range (0-{1})".format(
+                    track_index, len(all_tracks) - 1))
+
+            track = all_tracks[track_index]
+            is_return = track_index >= session_count
             
-            track = self._song.tracks[track_index]
-            
-            # Get clip slots
+            # Get clip slots (return tracks have none)
             clip_slots = []
-            for slot_index, slot in enumerate(track.clip_slots):
+            for slot_index, slot in enumerate([] if is_return else track.clip_slots):
                 clip_info = None
                 if slot.has_clip:
                     clip = slot.clip
@@ -613,10 +630,31 @@ class AbletonMCP(ControlSurface):
                     "type": self._get_device_type(device)
                 })
             
+            if is_return:
+                # Return tracks have no input type, arm state or clip slots
+                result = {
+                    "index": track_index,
+                    "track_number": track_index + 1,
+                    "name": track.name,
+                    "is_return_track": True,
+                    "is_audio_track": False,
+                    "is_midi_track": False,
+                    "is_group_track": False,
+                    "mute": track.mute,
+                    "solo": track.solo,
+                    "arm": None,
+                    "volume": track.mixer_device.volume.value,
+                    "panning": track.mixer_device.panning.value,
+                    "clip_slots": clip_slots,
+                    "devices": devices
+                }
+                return result
+
             is_group = bool(getattr(track, "is_foldable", False))
 
             result = {
                 "index": track_index,
+                "track_number": track_index + 1,
                 "name": track.name,
                 "is_audio_track": track.has_audio_input,
                 "is_midi_track": track.has_midi_input,
@@ -654,14 +692,25 @@ class AbletonMCP(ControlSurface):
             raise
     
     
+    def _resolve_track(self, track_index):
+        """Resolve a 0-based index to a track: session tracks, then return tracks.
+
+        Used by the handlers that make sense on return tracks (naming and
+        device handling). Clip and arrangement handlers keep indexing
+        self._song.tracks because return tracks have no clips.
+        """
+        all_tracks = list(self._song.tracks) + list(self._song.return_tracks)
+        if track_index < 0 or track_index >= len(all_tracks):
+            raise IndexError("Track index {0} out of range (0-{1})".format(
+                track_index, len(all_tracks) - 1))
+        return all_tracks[track_index]
+
     def _set_track_name(self, track_index, name):
-        """Set the name of a track"""
+        """Set the name of a track (return tracks come after session tracks)"""
         try:
-            if track_index < 0 or track_index >= len(self._song.tracks):
-                raise IndexError("Track index out of range")
-            
+            track = self._resolve_track(track_index)
+
             # Set the name
-            track = self._song.tracks[track_index]
             track.name = name
             
             result = {
@@ -671,6 +720,14 @@ class AbletonMCP(ControlSurface):
         except Exception as e:
             self.log_message("Error setting track name: " + str(e))
             raise
+
+    def _param_display(self, param):
+        """Return Live's own display string for a parameter, or None."""
+        try:
+            return str(param)
+        except Exception as e:
+            self.log_message("Error reading parameter display: " + str(e))
+            return None
 
     def _get_track_volume(self, track_index):
         """Get current volume and panning for a track's mixer fader."""
@@ -687,6 +744,7 @@ class AbletonMCP(ControlSurface):
                 "volume": vol_param.value,
                 "volume_min": vol_param.min,
                 "volume_max": vol_param.max,
+                "volume_display": self._param_display(vol_param),
                 "panning": pan_param.value,
                 "panning_min": pan_param.min,
                 "panning_max": pan_param.max,
@@ -715,6 +773,7 @@ class AbletonMCP(ControlSurface):
             return {
                 "track_name": track.name,
                 "volume": vol_param.value,
+                "volume_display": self._param_display(vol_param),
             }
         except Exception as e:
             self.log_message("Error setting track volume: " + str(e))
@@ -1085,13 +1144,10 @@ class AbletonMCP(ControlSurface):
     
     
     def _load_browser_item(self, track_index, item_uri):
-        """Load a browser item onto a track by its URI"""
+        """Load a browser item onto a track by its URI (return tracks come after session tracks)"""
         try:
-            if track_index < 0 or track_index >= len(self._song.tracks):
-                raise IndexError("Track index out of range")
-            
-            track = self._song.tracks[track_index]
-            
+            track = self._resolve_track(track_index)
+
             # Access the application's browser instance instead of creating a new one
             app = self.application()
             
@@ -1104,14 +1160,29 @@ class AbletonMCP(ControlSurface):
             # Select the track
             self._song.view.selected_track = track
             
+            devices_before = [d.name for d in track.devices]
+
             # Load the item
             app.browser.load_item(item)
+
+            devices_after = [d.name for d in track.devices]
+            # Names present after the load that were not there before
+            # (multiset difference, so duplicate device names still count).
+            remaining = list(devices_before)
+            new_devices = []
+            for name in devices_after:
+                if name in remaining:
+                    remaining.remove(name)
+                else:
+                    new_devices.append(name)
             
             result = {
                 "loaded": True,
                 "item_name": item.name,
                 "track_name": track.name,
-                "uri": item_uri
+                "uri": item_uri,
+                "new_devices": new_devices,
+                "devices_after": devices_after
             }
             return result
         except Exception as e:
@@ -1599,6 +1670,36 @@ class AbletonMCP(ControlSurface):
             self.log_message("Error setting device parameter: " + str(e))
             raise
 
+    def _get_device_parameter_display(self, track_index, device_index, chain_index=None,
+                                      parameter_name=None, parameter_index=None):
+        """Read one parameter's current display string (read-only).
+
+        Some plugins only refresh a parameter's display text after the write
+        that changed it has been read back, so set_device_parameter's reply can
+        lag one write behind. The server calls this after the write instead.
+        """
+        try:
+            track, device = self._resolve_device(track_index, device_index)
+
+            target_device = device
+            if chain_index is not None:
+                if not device.can_have_chains:
+                    raise ValueError("Device '{0}' is not a rack".format(device.name))
+                chain = device.chains[chain_index]
+                if not chain.devices:
+                    raise ValueError("Chain '{0}' has no devices".format(chain.name))
+                target_device = chain.devices[0]
+
+            param, match_type = self._find_parameter(
+                target_device, name=parameter_name, index=parameter_index)
+            return {
+                "parameter_name": param.name,
+                "display_value": str(param),
+            }
+        except Exception as e:
+            self.log_message("Error reading device parameter display: " + str(e))
+            raise
+
     def _set_device_enabled(self, track_index, device_index, chain_index=None, enabled=True):
         """Enable or disable a device via its 'Device On' parameter."""
         try:
@@ -1807,18 +1908,14 @@ class AbletonMCP(ControlSurface):
         """Resolve a device reference to (track, device) tuple.
 
         Parameters:
-        - track_index: 0-based track index
+        - track_index: 0-based track index (return tracks come after session tracks)
         - device_index: 0-based device index on track (or within chain)
         - chain_index: optional 0-based chain index for rack devices
 
         Returns (track, device) tuple.
         Raises IndexError or ValueError on invalid references.
         """
-        if track_index < 0 or track_index >= len(self._song.tracks):
-            raise IndexError("Track index {0} out of range (0-{1})".format(
-                track_index, len(self._song.tracks) - 1))
-
-        track = self._song.tracks[track_index]
+        track = self._resolve_track(track_index)
 
         if device_index < 0 or device_index >= len(track.devices):
             raise IndexError("Device index {0} out of range on track '{1}' (0-{2})".format(
